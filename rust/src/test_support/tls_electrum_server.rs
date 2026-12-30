@@ -1,14 +1,15 @@
-//! A TLS Electrum server with a self-signed certificate, speaking just enough of the protocol to
-//! check a node and decode headers, for certificate pinning tests
+//! Electrum servers that speak just enough of the protocol to check a node and decode headers.
+//! The TLS server presents a self-signed certificate for pinning tests. The plaintext server is
+//! the one the default client can use, since that client rejects a self-signed certificate
 
 #![allow(clippy::disallowed_methods, reason = "the fixture serves on its own threads")]
 
 use std::{
-    io::{BufRead as _, BufReader, ErrorKind, Write as _},
+    io::{BufRead as _, BufReader, ErrorKind, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -34,6 +35,7 @@ pub(crate) struct TlsElectrumServer {
     pub(crate) port: u16,
     fingerprint: CertificateFingerprint,
     hang_up: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
@@ -64,6 +66,11 @@ impl TlsElectrumServer {
         self.fingerprint
     }
 
+    /// TCP connections accepted so far, including one opened to reconnect
+    pub(crate) fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
     /// Closes the connection after the next reply, so the caller has to reconnect, once, the way
     /// a dropped socket does
     pub(crate) fn hang_up_once(&self) {
@@ -86,48 +93,59 @@ impl TlsElectrumServer {
         let port = listener.local_addr().unwrap().port();
         let config = Arc::new(config);
         let hang_up = Arc::new(AtomicBool::new(false));
-        let server_hang_up = hang_up.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_hang_up = Arc::clone(&hang_up);
+        let serve: Arc<dyn Fn(&TcpStream) + Send + Sync> =
+            Arc::new(move |tcp| serve_tls(Arc::clone(&config), tcp, &server_hang_up));
 
-        listener.set_nonblocking(true).unwrap();
-        let (stop, shutdown) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            thread::scope(|scope| {
-                let mut clients = Vec::new();
+        let (stop, worker) = spawn_server(listener, Arc::clone(&connections), serve);
 
-                while shutdown.try_recv().is_err() {
-                    match listener.accept() {
-                        Ok((tcp, _)) => {
-                            // some platforms inherit the listener's nonblocking mode
-                            tcp.set_nonblocking(false).unwrap();
+        Some(Self { port, fingerprint, hang_up, connections, stop, worker: Some(worker) })
+    }
+}
 
-                            // a strong reference here would keep a deliberate hang-up alive
-                            let tcp = Arc::new(tcp);
-                            clients.push(Arc::downgrade(&tcp));
-                            let config = config.clone();
-                            let hang_up = server_hang_up.clone();
-                            scope.spawn(move || serve(config, &tcp, &hang_up));
-                        }
+/// A plaintext Electrum server on loopback
+pub(crate) struct PlainElectrumServer {
+    pub(crate) port: u16,
+    hang_up: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    stop: mpsc::Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
 
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                            if shutdown.recv_timeout(Duration::from_millis(5))
-                                != Err(RecvTimeoutError::Timeout)
-                            {
-                                break;
-                            }
-                        }
+impl PlainElectrumServer {
+    /// Serves the same replies as [`TlsElectrumServer`], without TLS
+    pub(crate) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback binds");
+        let port = listener.local_addr().unwrap().port();
+        let hang_up = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_hang_up = Arc::clone(&hang_up);
+        let serve: Arc<dyn Fn(&TcpStream) + Send + Sync> =
+            Arc::new(move |tcp| serve_plain(tcp, &server_hang_up));
 
-                        Err(_) => break,
-                    }
-                }
+        let (stop, worker) = spawn_server(listener, Arc::clone(&connections), serve);
 
-                // wake idle TLS reads before the scope joins its connection threads
-                for client in clients.iter().filter_map(Weak::upgrade) {
-                    let _ = client.shutdown(Shutdown::Both);
-                }
-            });
-        });
+        Self { port, hang_up, connections, stop, worker: Some(worker) }
+    }
 
-        Some(Self { port, fingerprint, hang_up, stop, worker: Some(worker) })
+    /// TCP connections accepted so far, including one opened to reconnect
+    pub(crate) fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Closes the connection after the next reply, so the caller has to reconnect once
+    pub(crate) fn hang_up_once(&self) {
+        self.hang_up.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for PlainElectrumServer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("plaintext electrum server stopped");
+        }
     }
 }
 
@@ -140,9 +158,63 @@ impl Drop for TlsElectrumServer {
     }
 }
 
-fn serve(config: Arc<ServerConfig>, tcp: &TcpStream, hang_up: &AtomicBool) {
+fn spawn_server(
+    listener: TcpListener,
+    connections: Arc<AtomicUsize>,
+    serve: Arc<dyn Fn(&TcpStream) + Send + Sync>,
+) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    listener.set_nonblocking(true).unwrap();
+    let (stop, shutdown) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        thread::scope(|scope| {
+            let mut clients = Vec::new();
+
+            while shutdown.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        // some platforms inherit the listener's nonblocking mode
+                        tcp.set_nonblocking(false).unwrap();
+                        connections.fetch_add(1, Ordering::SeqCst);
+
+                        // a strong reference here would keep a deliberate hang-up alive
+                        let tcp = Arc::new(tcp);
+                        clients.push(Arc::downgrade(&tcp));
+                        let serve = Arc::clone(&serve);
+                        scope.spawn(move || serve(&tcp));
+                    }
+
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if shutdown.recv_timeout(Duration::from_millis(5))
+                            != Err(RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
+                    }
+
+                    Err(_) => break,
+                }
+            }
+
+            // wake idle reads before the scope joins its connection threads
+            for client in clients.iter().filter_map(Weak::upgrade) {
+                let _ = client.shutdown(Shutdown::Both);
+            }
+        });
+    });
+
+    (stop, worker)
+}
+
+fn serve_tls(config: Arc<ServerConfig>, tcp: &TcpStream, hang_up: &AtomicBool) {
     let Ok(session) = ServerConnection::new(config) else { return };
-    let mut reader = BufReader::new(StreamOwned::new(session, tcp));
+    answer(&mut BufReader::new(StreamOwned::new(session, tcp)), hang_up);
+}
+
+fn serve_plain(tcp: &TcpStream, hang_up: &AtomicBool) {
+    answer(&mut BufReader::new(tcp), hang_up);
+}
+
+fn answer<S: std::io::Read + Write>(reader: &mut BufReader<S>, hang_up: &AtomicBool) {
     let mut line = String::new();
 
     while reader.read_line(&mut line).unwrap_or(0) > 0 {

@@ -136,7 +136,7 @@ impl ElectrumClient {
         // use spawn_blocking for the synchronous TCP connection to avoid blocking the async runtime
         let inner_client = cove_tokio::unblock::run_blocking(move || match trust {
             None => connect(&url, electrum_config(&route, purpose))
-                .map(|client| Transport::Default(Box::new(client)))
+                .map(|client| Transport::Default(transport::SharedClient::new(client)))
                 .map_err(Error::CreateElectrumClient),
 
             Some(trust) => Transport::connect_pinned(&url, trust, route, purpose)

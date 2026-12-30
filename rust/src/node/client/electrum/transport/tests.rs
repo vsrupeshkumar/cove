@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use cove_http::NetworkRoute;
 use cove_types::network::Network;
 use parking_lot::RwLockReadGuard;
@@ -12,7 +14,9 @@ use crate::{
     test_support::{
         ensure_tokio_runtime,
         socks_proxy::{PROXY_ONLY_HOST, ProxiedTarget, RecordingSocksProxy},
-        tls_electrum_server::{PROTOCOL_VERSION, TEST_HEIGHT, TlsElectrumServer, self_signed},
+        tls_electrum_server::{
+            PROTOCOL_VERSION, PlainElectrumServer, TEST_HEIGHT, TlsElectrumServer, self_signed,
+        },
     },
 };
 
@@ -217,24 +221,69 @@ async fn a_pinned_client_recovers_when_the_server_hangs_up() {
     assert_eq!(client.get_height().await.unwrap(), TEST_HEIGHT, "did not reconnect");
 }
 
-// the reconnect takes a read lock and then a write lock, so callers that all find the
-// connection dead at once must not deadlock or each open their own
+// One overlap can miss electrum-client waking the next reader before it releases the reader lock.
+// That caller waits on a channel with no timeout, so the stall only shows up over many rounds.
+const OVERLAPPING_ROUNDS: usize = 300;
+
 #[tokio::test]
 async fn concurrent_calls_share_one_reconnect() {
     let server = TlsElectrumServer::start("localhost");
     let node = node("localhost", server.port, Some(pinned(server.fingerprint())));
     let client = client(&node).await.unwrap();
+    assert_eq!(server.connections(), 1);
 
+    overlapping_heights(client.clone(), OVERLAPPING_ROUNDS, Duration::from_secs(5)).await;
+
+    let open = server.connections();
     server.hang_up_once();
-    let calls = (0..8)
-        .map(|_| {
-            let client = client.clone();
-            tokio::spawn(async move { client.get_height().await })
-        })
-        .collect::<Vec<_>>();
+    overlapping_heights(client.clone(), 1, Duration::from_secs(8)).await;
+    assert_eq!(server.connections(), open + 1, "concurrent callers opened more than one reconnect");
 
-    for call in calls {
-        assert_eq!(call.await.unwrap().unwrap(), TEST_HEIGHT);
+    assert_eq!(client.get_height().await.unwrap(), TEST_HEIGHT);
+    assert_eq!(server.connections(), open + 1, "a later call did not reuse the reconnected socket");
+}
+
+#[tokio::test]
+async fn concurrent_calls_on_the_default_client_share_one_reconnect() {
+    let server = PlainElectrumServer::start();
+    let node = Node {
+        tls: None,
+        ..Node::new_electrum(
+            "test".to_string(),
+            format!("tcp://127.0.0.1:{}", server.port),
+            Network::Bitcoin,
+        )
+    };
+    let client = client(&node).await.unwrap();
+    assert_eq!(server.connections(), 1);
+
+    overlapping_heights(client.clone(), OVERLAPPING_ROUNDS, Duration::from_secs(5)).await;
+
+    let open = server.connections();
+    server.hang_up_once();
+    overlapping_heights(client.clone(), 1, Duration::from_secs(8)).await;
+    assert_eq!(server.connections(), open + 1, "concurrent callers opened more than one reconnect");
+
+    assert_eq!(client.get_height().await.unwrap(), TEST_HEIGHT);
+    assert_eq!(server.connections(), open + 1, "a later call did not reuse the reconnected socket");
+}
+
+async fn overlapping_heights(client: ElectrumClient, rounds: usize, round_limit: Duration) {
+    for _ in 0..rounds {
+        let calls = (0..8)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.get_height().await })
+            })
+            .collect::<Vec<_>>();
+
+        let joined = async {
+            for call in calls {
+                assert_eq!(call.await.unwrap().unwrap(), TEST_HEIGHT);
+            }
+        };
+
+        tokio::time::timeout(round_limit, joined).await.expect("concurrent electrum calls stalled");
     }
 }
 

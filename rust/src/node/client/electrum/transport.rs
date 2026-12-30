@@ -15,7 +15,7 @@ use bdk_electrum::electrum_client::{
 use bitcoin::{Script, Txid, consensus::deserialize, hex::FromHex as _};
 use cove_http::NetworkRoute;
 use cove_util::ResultExt as _;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustls::{
     CertificateError, ClientConnection, StreamOwned,
     pki_types::{CertificateDer, ServerName},
@@ -34,12 +34,32 @@ const DEFAULT_SSL_PORT: u16 = 50002;
 /// blocking thread for the rest of the session, while leaving room for a slow batch reply
 const DIRECT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// One Electrum [`Client`], with its calls serialized
+///
+/// electrum-client wakes the next reader before it releases the reader lock. The woken call can
+/// miss that lock and wait on a channel that has no socket timeout. That wait also holds the
+/// client's read lock, so reconnect cannot start. One call at a time never hands the reader off
+pub(crate) struct SharedClient {
+    client: Box<Client>,
+    calls: Mutex<()>,
+}
+
+impl SharedClient {
+    pub(crate) fn new(client: Client) -> Self {
+        Self { client: Box::new(client), calls: Mutex::new(()) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.calls.lock()
+    }
+}
+
 /// Which Electrum client backs a connection
 ///
 /// [`Client`] stays the default. A pinned certificate needs a TLS session built from Cove's own
 /// rustls config, and [`RawClient`] is the only electrum-client type that takes one
 pub enum Transport {
-    Default(Box<Client>),
+    Default(SharedClient),
     Pinned(Box<Pinned>),
 }
 
@@ -53,7 +73,14 @@ impl Transport {
     ) -> Result<Self, ConnectError> {
         let target = Target::parse(url)?;
         let connection = connect(&target, trust, &route)?;
-        let pinned = Pinned { purpose, target, trust, route, connection: RwLock::new(connection) };
+        let pinned = Pinned {
+            purpose,
+            target,
+            trust,
+            route,
+            connection: RwLock::new(connection),
+            calls: Mutex::new(()),
+        };
 
         Ok(Self::Pinned(Box::new(pinned)))
     }
@@ -71,6 +98,8 @@ pub struct Pinned {
     trust: TlsTrust,
     route: NetworkRoute,
     connection: RwLock<Connection>,
+    /// One call at a time, for the same reader handoff as [`SharedClient`]
+    calls: Mutex<()>,
 }
 
 struct Connection {
@@ -89,6 +118,8 @@ impl Pinned {
     /// Follows electrum-client's retry rule: a protocol error came from the server and would
     /// repeat, while anything else may be a broken socket
     fn call<T>(&self, call: impl Fn(&Connection) -> Result<T, Error>) -> Result<T, Error> {
+        let _one_call = self.calls.lock();
+
         let (error, generation) = {
             let connection = self.read();
 
@@ -403,7 +434,10 @@ fn handshake_error(error: std::io::Error) -> ConnectError {
 macro_rules! dispatch {
     ($self:expr, $method:ident $(, $arg:expr)*) => {
         match $self {
-            Transport::Default(inner) => inner.$method($($arg),*),
+            Transport::Default(inner) => {
+                let _one_call = inner.lock();
+                inner.client.$method($($arg),*)
+            }
             Transport::Pinned(pinned) => {
                 pinned.call(|connection| connection.client.$method($($arg),*))
             }
@@ -415,7 +449,10 @@ macro_rules! dispatch {
 macro_rules! dispatch_cloned {
     ($self:expr, $method:ident $(, $arg:expr)*; $cloned:ident) => {
         match $self {
-            Transport::Default(inner) => inner.$method($($arg,)* $cloned),
+            Transport::Default(inner) => {
+                let _one_call = inner.lock();
+                inner.client.$method($($arg,)* $cloned)
+            }
             Transport::Pinned(pinned) => {
                 pinned.call(|connection| connection.client.$method($($arg,)* $cloned.clone()))
             }
@@ -452,7 +489,10 @@ impl ElectrumApi for Transport {
 
     fn block_headers(&self, start_height: usize, count: usize) -> Result<GetHeadersRes, Error> {
         match self {
-            Self::Default(inner) => inner.block_headers(start_height, count),
+            Self::Default(inner) => {
+                let _one_call = inner.lock();
+                inner.client.block_headers(start_height, count)
+            }
             Self::Pinned(pinned) => {
                 pinned.call(|connection| block_headers(connection, start_height, count))
             }
@@ -499,6 +539,7 @@ impl ElectrumApi for Transport {
         if let Self::Pinned(pinned) = self
             && pinned.purpose == ClientPurpose::PayjoinBroadcast
         {
+            let _one_call = pinned.calls.lock();
             return pinned.read().client.transaction_broadcast_raw(raw_tx);
         }
 
